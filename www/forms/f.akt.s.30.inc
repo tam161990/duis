@@ -696,26 +696,34 @@ if($oForm->getValue('action'))
     }
     else if($oForm->getValue('action') == OP_RETURN)
     {
-        if($isAuto == 1) {
+        $returnActId = (int)$oForm->getValue('actId');
+        if ($returnActId <= 0)
+        {
+            $returnActId = (int)$actId;
+        }
+        $returnActInfo = ($returnActId > 0) ? dbProc::getRbfActInfo($returnActId) : false;
+        $isAutoReturn = ($returnActInfo && !empty($returnActInfo['RAKT_IS_AUTO']));
+
+        if ($isAutoReturn) {
             // Undo current starpakt: DARBI rows + approve dates on rbf_akta_darbi
-            dbProc::revertRbfStarpaktSubmission($actId);
+            dbProc::revertRbfStarpaktSubmission($returnActId);
         }
 
         // open the object
-        dbProc::closeObject($actId, 0);
+        dbProc::closeObject($returnActId, 0);
 
         // Get old status before update
         $oldStatus = STAT_ACCEPT;
 
         // Return (ACCEPT → RETURN) - also saves audit record automatically
-        $r = dbProc::updateRbfActStatus($actId, STAT_RETURN, $userId);
+        $r = dbProc::updateRbfActStatus($returnActId, STAT_RETURN, $userId);
         
         // Save user action
         dbProc::setUserActionDate($userId, ACT_RETURN_ACCEPT);
         
         // Send email notification about status change
         if($r !== false) {
-            email::sendRbfActStatusChangeNotification($actId, $oldStatus, STAT_RETURN, $userId);
+            email::sendRbfActStatusChangeNotification($returnActId, $oldStatus, STAT_RETURN, $userId);
         }
         
         if($r)
@@ -725,7 +733,7 @@ if($oForm->getValue('action'))
             
             $oLink=new urlQuery();
             $oLink->addPrm(FORM_ID, 'f.akt.s.30');
-            $oLink->addPrm('actId', $actId);
+            $oLink->addPrm('actId', $returnActId);
             RequestHandler::makeRedirect($oLink->getQuery());
         }
         else
