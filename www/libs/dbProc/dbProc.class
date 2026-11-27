@@ -13759,8 +13759,8 @@ class dbProc extends dbLayer
 			return false;
 		}
 		
-		// If this is a final act, always return period 3
-		if (!empty($result[0]['RAKT_IR_OBJEKTS_PABEIGTS']))
+		// Finalized object: period 3 for export/UI, but not for pending economist RETURN (see $forApproval)
+		if (!empty($result[0]['RAKT_IR_OBJEKTS_PABEIGTS']) && !$forApproval)
 		{
 			return 3;
 		}
@@ -14339,34 +14339,119 @@ class dbProc extends dbLayer
 	}
 
 	/**
-	 * Economist return: undo current starpakt export (DARBI rows, dates on rbf_akta_darbi).
+	 * SQL: auto (exported) DARBI rows — exportAutoActWorksToDarbi does not set DRBI_IS_WORKER (often NULL).
 	 */
-	public static function revertRbfStarpaktSubmission($actId)
+	private static function sqlDarbiAutoRowsFilter()
 	{
+		return '(`DRBI_IS_WORKER` = 0 OR `DRBI_IS_WORKER` IS NULL)';
+	}
+
+	/**
+	 * Whether this starpakt quart has rbf_akta_darbi / DARBI data to revert.
+	 */
+	private static function rbfStarpaktHasRevertableData($actId, $period, $oDB)
+	{
+		$periodInt = intval($period);
+		$radrQ = 'SELECT COUNT(*) AS cnt FROM `rbf_akta_darbi`
+			WHERE `RADR_FAKT_ID` = "'.dbLayer::quote_smart($actId).'"
+			AND `RADR_IS_PROCESSED` = 1
+			AND `RADR_ACT_QUART` = '.$periodInt;
+		$radrRes = $oDB->makeQuery($radrQ);
+		if (is_array($radrRes) && isset($radrRes[0]['cnt']) && (int)$radrRes[0]['cnt'] > 0)
+		{
+			return true;
+		}
+
+		$darbiQ = 'SELECT COUNT(*) AS cnt FROM `DARBI`
+			WHERE `DRBI_RAKT_ID` = "'.dbLayer::quote_smart($actId).'"
+			AND '.self::sqlDarbiAutoRowsFilter().'
+			AND `DRBI_ACT_QUART` = "'.dbLayer::quote_smart($periodInt).'"';
+		$darbiRes = $oDB->makeQuery($darbiQ);
+		return (is_array($darbiRes) && isset($darbiRes[0]['cnt']) && (int)$darbiRes[0]['cnt'] > 0);
+	}
+
+	/**
+	 * Starpakt quart to revert: audit-based period, then max quart from exported data (audit/history mismatch).
+	 */
+	private static function resolveRbfRevertStarpaktPeriod($actId)
+	{
+		$oDB = new dbLayer();
 		$period = self::getActLifePeriod($actId, true);
 		if ($period === false)
 		{
 			$period = 1;
 		}
+		$period = intval($period);
+
+		if (self::rbfStarpaktHasRevertableData($actId, $period, $oDB))
+		{
+			return $period;
+		}
+
+		$dataPeriod = false;
+
+		$radrMaxQ = 'SELECT MAX(`RADR_ACT_QUART`) AS p FROM `rbf_akta_darbi`
+			WHERE `RADR_FAKT_ID` = "'.dbLayer::quote_smart($actId).'"
+			AND `RADR_IS_PROCESSED` = 1
+			AND `RADR_ACT_QUART` IS NOT NULL AND `RADR_ACT_QUART` > 0';
+		$radrMax = $oDB->makeQuery($radrMaxQ);
+		if (is_array($radrMax) && !empty($radrMax[0]['p']))
+		{
+			$dataPeriod = (int)$radrMax[0]['p'];
+		}
+
+		$darbiMaxQ = 'SELECT MAX(`DRBI_ACT_QUART`) AS p FROM `DARBI`
+			WHERE `DRBI_RAKT_ID` = "'.dbLayer::quote_smart($actId).'"
+			AND '.self::sqlDarbiAutoRowsFilter();
+		$darbiMax = $oDB->makeQuery($darbiMaxQ);
+		if (is_array($darbiMax) && !empty($darbiMax[0]['p']))
+		{
+			$darbiPeriod = (int)$darbiMax[0]['p'];
+			if ($dataPeriod === false || $darbiPeriod > $dataPeriod)
+			{
+				$dataPeriod = $darbiPeriod;
+			}
+		}
+
+		if ($dataPeriod !== false && self::rbfStarpaktHasRevertableData($actId, $dataPeriod, $oDB))
+		{
+			files::wh_log('[RBF RETURN] actId='.$actId.' revert quart from audit='.$period.' to data='.$dataPeriod);
+			return $dataPeriod;
+		}
+
+		if ($dataPeriod !== false)
+		{
+			files::wh_log('[RBF RETURN] actId='.$actId.' revert quart audit='.$period.' fallback data='.$dataPeriod);
+			return $dataPeriod;
+		}
+
+		files::wh_log('[RBF RETURN] actId='.$actId.' revert quart audit='.$period.' (no exported data match)');
+		return $period;
+	}
+
+	/**
+	 * Economist return: undo current starpakt export (DARBI rows, dates on rbf_akta_darbi).
+	 */
+	public static function revertRbfStarpaktSubmission($actId)
+	{
+		$period = self::resolveRbfRevertStarpaktPeriod($actId);
+		$periodInt = intval($period);
 
 		$oDB = new dbLayer();
-		$periodSql = dbLayer::quote_smart(intval($period));
 
-		// Match rbf rows to this starpakt via DARBI (same dates as export/PDF), not AAUD timestamps
-		// (AAUD and RADR can differ by timezone; DARBI dates are set together with RADR on export)
-		// Reset only rows exported with this starpakt (by RADR_ACT_QUART)
+		// Reset rows exported with this starpakt (by RADR_ACT_QUART)
 		$resetRbfQuery = 'UPDATE `rbf_akta_darbi`
 			SET `RADR_APPROVE_DATE` = NULL, `RADR_IS_PROCESSED` = 0, `RADR_ACT_QUART` = NULL
 			WHERE `RADR_FAKT_ID` = "'.dbLayer::quote_smart($actId).'"
-			AND `RADR_ACT_QUART` = "'.$periodSql.'"';
+			AND `RADR_ACT_QUART` = '.$periodInt;
 		$oDB->makeQuery($resetRbfQuery);
 
-		// Legacy rows without RADR_ACT_QUART: match export timestamp batch from DARBI (never by calc code alone)
+		// Legacy rows without RADR_ACT_QUART: match export timestamp batch from DARBI for this quart
 		$darbiBatchQuery = 'SELECT DISTINCT `DRBI_WORK_APROVE_DATE` AS approve_ts
 			FROM `DARBI`
 			WHERE `DRBI_RAKT_ID` = "'.dbLayer::quote_smart($actId).'"
-			AND `DRBI_IS_WORKER` = 0
-			AND `DRBI_ACT_QUART` = "'.$periodSql.'"
+			AND '.self::sqlDarbiAutoRowsFilter().'
+			AND `DRBI_ACT_QUART` = "'.dbLayer::quote_smart($periodInt).'"
 			AND `DRBI_WORK_APROVE_DATE` IS NOT NULL
 			AND `DRBI_WORK_APROVE_DATE` != "0000-00-00 00:00:00"';
 		$darbiBatch = $oDB->makeQuery($darbiBatchQuery);
@@ -14393,20 +14478,20 @@ class dbProc extends dbLayer
 			}
 		}
 
-		// Remove auto DARBI exported with this starpakt
 		$deleteDarbiQuery = 'DELETE FROM `DARBI`
 			WHERE `DRBI_RAKT_ID` = "'.dbLayer::quote_smart($actId).'"
-			AND `DRBI_IS_WORKER` = 0
-			AND `DRBI_ACT_QUART` = "'.$periodSql.'"';
+			AND '.self::sqlDarbiAutoRowsFilter().'
+			AND `DRBI_ACT_QUART` = "'.dbLayer::quote_smart($periodInt).'"';
 		$oDB->makeQuery($deleteDarbiQuery);
 
-		// Clear manual work approve dates for this period
 		$clearManualQuery = 'UPDATE `DARBI`
 			SET `DRBI_WORK_APROVE_DATE` = NULL
 			WHERE `DRBI_RAKT_ID` = "'.dbLayer::quote_smart($actId).'"
 			AND `DRBI_IS_WORKER` = 1
-			AND `DRBI_ACT_QUART` = "'.dbLayer::quote_smart(intval($period)).'"';
+			AND `DRBI_ACT_QUART` = "'.dbLayer::quote_smart($periodInt).'"';
 		$oDB->makeQuery($clearManualQuery);
+
+		files::wh_log('[RBF RETURN] actId='.$actId.' reverted starpakt quart='.$periodInt);
 
 		return true;
 	}
